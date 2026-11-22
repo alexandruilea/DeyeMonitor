@@ -20,7 +20,7 @@ from src.tapo_manager import TapoManager
 from src.inverter_fan_logic import FanSettings, FanResult, decide_fan_state
 from src.ems_logic import EMSLogic, EMSParameters, LogicResult
 from src.tuya_charger import TuyaChargerManager
-from src.ev_logic import EVChargingLogic, EVSettings, EVResult
+from src.ev_logic import EVChargingLogic, EVSettings, EVResult, status_log_key
 from src.tuya_heatpump import TuyaHeatpumpManager
 from src.tuya_heatpump_logic import HeatpumpLogic, HeatpumpSettings, HeatpumpResult
 from src.weather_forecast import WeatherForecast
@@ -2316,15 +2316,8 @@ class DeyeApp(ctk.CTk):
         self._prev_ev_total_load_w = total_load_w
         self._check_ev_load_drop(total_load_w, charger_state.is_charging, power_w, time.time())
 
-        # Log only on state changes to avoid spam
-        # For solar charging, ignore wattage fluctuations — dedup on amps and phase only
-        if result == EVResult.SOLAR_CHARGING:
-            import re
-            m = re.search(r'(\d+)A', detail)
-            m_phase = re.search(r'(\d+P(?:-L\d)?)', detail)
-            ev_key = (result, m.group(1) if m else detail, m_phase.group(1) if m_phase else "")
-        else:
-            ev_key = (result, detail)
+        # Log only on state changes to avoid spam (live W/Wh figures are ignored)
+        ev_key = status_log_key(result, detail)
         if ev_key != getattr(self, "_last_ev_key", None):
             self._last_ev_key = ev_key
             if result in (EVResult.CHARGING, EVResult.SOLAR_CHARGING,

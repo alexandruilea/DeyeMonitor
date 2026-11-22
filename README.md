@@ -59,7 +59,7 @@ A professional Energy Management System for Deye inverters with Tapo smart plug 
     - **Battery pacing** — At night, spreads charge over remaining hours until a target time to avoid draining the house battery
   - _Protection_:
     - **SOC-gated** — Only starts when SOC ≥ start threshold; stops if it drops to stop threshold
-    - **Grid-pull stop** — Stops charging if grid import is sustained for 5+ minutes (battery exhausted)
+    - **Grid-pull stop** — In solar-follow mode, stops charging if a car is drawing and grid import is sustained for 5+ minutes while the battery isn't charging (battery exhausted or maxed out); fixed-rate sessions run until the stop threshold, and an idle charger is left on
     - **Safe amp changes** — Stops charger before lowering amps, waits 5 s, then restarts to prevent overcurrent trips
     - **Boost** — Manual one-click override button to bypass start SOC threshold and begin charging immediately (still respects stop SOC safety limit)
   - _Rate limiting_: Configurable cooldown between any charger state changes

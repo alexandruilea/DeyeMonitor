@@ -7,6 +7,7 @@ Decides when to turn the charger on/off and what amperage to use based on:
   - Configurable rate-limit (one change every N minutes)
 """
 
+import re
 import time
 import math
 from dataclasses import dataclass
@@ -32,6 +33,21 @@ class EVResult(Enum):
     GRID_PULL_STOP = "Grid Pull Stop"
     STOPPED = "Stopped"
     IDLE = "Idle"
+
+
+def status_log_key(result: EVResult, detail: str) -> tuple:
+    """Key for logging EV statuses on transitions only.
+
+    Solar Charging and Battery Paced details carry live figures (surplus W,
+    paced Wh / hours left) that change every poll, so those are keyed on the
+    amps and phase alone; other statuses on their full detail.
+    """
+    if result in (EVResult.SOLAR_CHARGING, EVResult.BATTERY_PACED):
+        m_amps = re.search(r'(\d+)A', detail)
+        m_phase = re.search(r'(\d+P(?:-L\d)?)', detail)
+        return (result, m_amps.group(1) if m_amps else detail,
+                m_phase.group(1) if m_phase else "")
+    return (result, detail)
 
 
 @dataclass
@@ -269,12 +285,17 @@ class EVChargingLogic:
 
         soc = data.soc
 
-        # ── Grid-pull protection ─────────────────────────────────────
+        # ── Grid-pull protection (Solar Follow only) ─────────────────
         # If the battery has stopped discharging and we're importing
         # from the grid for over 5 minutes, stop EV charging to avoid
         # running the house off the grid. Bypassed when Boost is ON.
+        # Only in Solar Follow: a fixed-rate session runs until Stop SOC
+        # (so with Stop SOC below the inverter's floor it may use grid).
+        # Only while a car draws: an idle charger isn't using the grid, and
+        # switching it off would make the next car wait for Start SOC.
         importing_from_grid = data.grid_power > 50 and data.battery_power >= 0
-        if not settings.boost and importing_from_grid and charger_state.is_on:
+        if (settings.solar_mode and not settings.boost
+                and importing_from_grid and charger_state.is_charging):
             if self._state.grid_pull_since == 0:
                 self._state.grid_pull_since = now
             elif now - self._state.grid_pull_since > 300:  # 5 minutes

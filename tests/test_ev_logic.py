@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from src.deye_inverter import InverterData
-from src.ev_logic import EVChargingLogic, EVSettings, EVResult
+from src.ev_logic import EVChargingLogic, EVSettings, EVResult, status_log_key
 from src.tuya_charger import ChargerState, TuyaChargerManager
 
 
@@ -203,6 +203,97 @@ class TestPresetAfterTurnOn(unittest.TestCase):
         result, _ = self.logic.process(self.sunny, self.settings)
         self.assertEqual(self.charger.amps_sent[-1], 8)
         self.assertEqual(result, EVResult.IDLE)
+
+
+class TestGridPullStop(unittest.TestCase):
+    """Night log: battery idle at the inverter's 20% floor, house + EV on grid.
+    Grid Pull Stop applies only in Solar Follow; fixed-rate runs until Stop SOC."""
+
+    def make_logic(self, current_amps, phase_currents):
+        self.charger = FakeCharger(is_on=True, is_charging=True, current_amps=current_amps,
+                                   phase_currents=phase_currents)
+        self.logic = EVChargingLogic(self.charger)
+        self.data = make_data(pv_power=0, soc=20)
+        self.data.battery_power = 0   # battery held at the floor
+        self.data.grid_power = 6000   # importing for house + EV
+
+    def run_for(self, settings, seconds, start, step=60):
+        results = []
+        with patch("src.ev_logic.time.time") as clock:
+            for t in range(0, seconds + 1, step):
+                clock.return_value = start + t
+                results.append(self.logic.process(self.data, settings)[0])
+        return results
+
+    def test_solar_follow_stops_after_five_minutes_of_grid_import(self):
+        self.make_logic(8, (8.0, 8.0, 8.0))
+        results = self.run_for(make_settings(solar_mode=True), 360, start=1_000_000.0)
+        self.assertNotIn(EVResult.GRID_PULL_STOP, results[:-1])
+        self.assertEqual(results[-1], EVResult.GRID_PULL_STOP)
+        self.assertEqual(self.charger.on_off_sent, [False])
+
+    def test_fixed_rate_keeps_charging_on_grid_import(self):
+        self.make_logic(32, (32.0, 32.0, 32.0))
+        results = self.run_for(make_settings(solar_mode=False), 3 * 3600, start=1_000_000.0)
+        self.assertEqual(set(results), {EVResult.CHARGING})
+        self.assertEqual((self.charger.amps_sent, self.charger.on_off_sent), ([], []))
+
+    def test_battery_paced_session_at_floor_is_not_stopped(self):
+        # 21:34-00:16 in the log: 1P car on L1 at 20A, Solar Follow off, pacing on
+        self.make_logic(20, (20.0, 0.0, 0.0))
+        self.logic._state.detected_phases = 1
+        settings = make_settings(solar_mode=False, min_amps_1p=20, battery_capacity_ah=600)
+        with patch.object(EVChargingLogic, "_hours_until", return_value=9.4):
+            results = self.run_for(settings, 3 * 3600, start=1_000_000.0)
+        self.assertEqual(set(results), {EVResult.BATTERY_PACED})
+        self.assertEqual((self.charger.amps_sent, self.charger.on_off_sent), ([], []))
+
+    def test_switching_solar_follow_on_starts_a_fresh_timer(self):
+        self.make_logic(8, (8.0, 8.0, 8.0))
+        self.run_for(make_settings(solar_mode=False, max_amps=8), 1800, start=1_000_000.0)
+        results = self.run_for(make_settings(solar_mode=True), 360, start=1_002_000.0)
+        self.assertNotIn(EVResult.GRID_PULL_STOP, results[:-1])
+        self.assertEqual(results[-1], EVResult.GRID_PULL_STOP)
+
+    def test_idle_charger_is_not_stopped(self):
+        # 03:20 on Nov 22: charger ON at the 8A preset, no car, house on grid
+        self.make_logic(8, (0.0, 0.0, 0.0))
+        self.charger.state.is_charging = False
+        results = self.run_for(make_settings(solar_mode=True), 1800, start=1_000_000.0)
+        self.assertEqual(set(results), {EVResult.IDLE})
+        self.assertEqual((self.charger.amps_sent, self.charger.on_off_sent), ([], []))
+
+    def test_boost_bypasses_grid_pull_in_solar_follow(self):
+        self.make_logic(32, (32.0, 32.0, 32.0))
+        results = self.run_for(make_settings(solar_mode=True, boost=True), 1800, start=1_000_000.0)
+        self.assertNotIn(EVResult.GRID_PULL_STOP, results)
+        self.assertNotIn(False, self.charger.on_off_sent)
+
+
+class TestStatusLogKey(unittest.TestCase):
+    PACED = "{a}A paced ({p}, {wh}Wh / {h}h to 07:00)"
+
+    def paced(self, a=20, p="1P-L1", wh=1562, h=9.4):
+        return status_log_key(EVResult.BATTERY_PACED, self.PACED.format(a=a, p=p, wh=wh, h=h))
+
+    def test_battery_paced_ignores_energy_and_hours(self):
+        self.assertEqual(self.paced(), self.paced(wh=1561, h=9.3))
+        self.assertEqual(self.paced(), self.paced(wh=1869, h=7.6))
+
+    def test_battery_paced_logs_amps_and_phase_changes(self):
+        self.assertNotEqual(self.paced(), self.paced(a=26))
+        self.assertNotEqual(self.paced(), self.paced(p="3P"))
+
+    def test_solar_charging_ignores_surplus_watts(self):
+        a = status_log_key(EVResult.SOLAR_CHARGING, "20A (1P-L1, 4100W surplus)")
+        b = status_log_key(EVResult.SOLAR_CHARGING, "20A (1P-L1, 4350W surplus)")
+        self.assertEqual(a, b)
+
+    def test_other_statuses_key_on_full_detail(self):
+        a = status_log_key(EVResult.GRID_PULL_STOP, "Grid import 5018W for 5min")
+        b = status_log_key(EVResult.GRID_PULL_STOP, "Grid import 9019W for 5min")
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(self.paced(), status_log_key(EVResult.CHARGING, "20A (1P-L1, SOC 20%)"))
 
 
 class TestEVLoadDropHint(unittest.TestCase):
