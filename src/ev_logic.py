@@ -113,6 +113,12 @@ class EVState:
     last_seen_charging: Optional[bool] = None  # Car-drawing state on the previous cycle
     last_preset_time: float = 0.0    # When the idle preset was last sent (limits retries)
     awaiting_draw_since: float = 0.0  # When we switched the charger ON and are waiting for the car to draw
+    lowered_at: float = 0.0          # When we lowered the amps of a drawing car (it pauses while the charger applies it)
+    charger_reports_phases: bool = False  # The charger has reported per-phase currents at least once
+    last_drawing_time: float = 0.0   # Last cycle a car was drawing
+    grid_fed: bool = False           # Fixed-rate: the grid has been feeding the car, so use the phase minimum
+    grid_import_since: float = 0.0   # When the current stretch of grid import started (car drawing)
+    spare_since: float = 0.0         # When spare power started covering the higher rate (while grid-fed)
 
 
 class EVChargingLogic:
@@ -124,6 +130,17 @@ class EVChargingLogic:
     # After switching the charger ON, wait this long for the car to start drawing
     # before treating it as idle (the charger is polled every 60s while idle).
     PRESET_GRACE_S = 180
+    # Lowering the amps of a drawing car pauses it (the charger goes OFF → set → ON).
+    # For this long after such a change, a pause is that change, not the end of
+    # the session: phase detection, the idle preset and the cooldown are kept.
+    RESUME_GRACE_S = 180
+    # Fixed-rate: grid import above GRID_FED_IMPORT_W for GRID_FED_HOLD_S while a
+    # car draws means the grid feeds it, so it drops to the phase minimum. It goes
+    # back up after GRID_FED_HOLD_S of spare power covering the higher rate. The
+    # state is kept through stops shorter than GRID_FED_MEMORY_S.
+    GRID_FED_IMPORT_W = 200
+    GRID_FED_HOLD_S = 300
+    GRID_FED_MEMORY_S = 1800
 
     def __init__(self, charger: TuyaChargerManager, auto_default_phases: int = 3):
         self.charger = charger
@@ -149,13 +166,21 @@ class EVChargingLogic:
             return data.voltages[idx]
         return 230.0
 
+    def _in_resume_grace(self, now: float) -> bool:
+        """True shortly after we lowered the amps of a drawing car, while it may pause."""
+        return (self._state.lowered_at > 0
+                and now - self._state.lowered_at < self.RESUME_GRACE_S)
+
     def _resolve_active_phases(self, data: InverterData, settings: EVSettings,
-                               charger_state: ChargerState) -> Tuple[int, int]:
+                               charger_state: ChargerState,
+                               now: Optional[float] = None) -> Tuple[int, int]:
         """Resolve whether to calculate as 1-phase or 3-phase, and which phase for 1-phase.
 
         Returns (active_phases, single_phase_idx) where active_phases is 1 or 3,
         and single_phase_idx is 0 (L1), 1 (L2), or 2 (L3).
         """
+        if now is None:
+            now = time.time()
         mode = (settings.phases or "auto").lower()
         is_manual_1p = mode in ("1", "1p", "single")
         is_manual_3p = mode in ("3", "3p", "three")
@@ -166,7 +191,13 @@ class EVChargingLogic:
             # Check 1: Direct telemetry from charger if available
             c_phases = getattr(charger_state, "phase_currents", (0.0, 0.0, 0.0))
             if any(c > 1.0 for c in c_phases):
+                self._state.charger_reports_phases = True
                 active_list = [i for i, c in enumerate(c_phases) if c > 1.5]
+            elif self._state.charger_reports_phases:
+                # The charger reports per-phase currents but shows none yet: the
+                # car hasn't started drawing (e.g. right after an amp change).
+                # House loads on the other phases would look like a 3-phase car.
+                active_list = []
             else:
                 # Check 2: Inverter total load per phase
                 active_list = []
@@ -196,8 +227,9 @@ class EVChargingLogic:
                         self._state.detected_single_phase_idx = active_idx
                         self._state.last_decision_time = 0.0  # Allow immediate adaptation to 1P min amps
                         print(f"[EV] Auto-detected 1-phase EV on L{active_idx + 1} at {i_amps}A (adapting immediately)")
-        else:
+        elif not self._in_resume_grace(now):
             # Not actively drawing current: if in auto mode, restore the configured default phase assumption
+            # (unless the car is only paused by our own amp change)
             if not is_manual_1p and not is_manual_3p:
                 self._state.detected_phases = settings.auto_default_phases
                 self._state.phase_detect_streak_3p = 0
@@ -225,32 +257,37 @@ class EVChargingLogic:
         if not charger_state.is_connected:
             return EVResult.CHARGER_OFFLINE, ""
 
-        active_phases, single_phase_idx = self._resolve_active_phases(data, settings, charger_state)
+        now = time.time()
+        active_phases, single_phase_idx = self._resolve_active_phases(data, settings, charger_state, now)
         self.active_phases = active_phases
         self.single_phase_idx = single_phase_idx
         phase_label = "3P" if active_phases == 3 else f"1P-L{single_phase_idx + 1}"
 
         # A new session starts from the low idle preset, so give it its target
         # right away instead of waiting out the cooldown (raising is always safe).
+        # A car resuming after our own amp change is the same session.
+        resuming = self._in_resume_grace(now)
         if charger_state.is_charging and self._state.last_seen_charging is False:
-            self._state.last_decision_time = 0.0
-            self._state.last_preset_time = 0.0
+            if resuming:
+                self._state.lowered_at = 0.0
+            else:
+                self._state.last_decision_time = 0.0
+                self._state.last_preset_time = 0.0
         self._state.last_seen_charging = charger_state.is_charging
         if charger_state.is_charging:
             self._state.awaiting_draw_since = 0.0
+        self._track_grid_fed(data, settings, charger_state, now, active_phases)
 
         # ── Grid charge mode — charge at configured amps while grid available ─
         if settings.grid_charge and data.is_grid_connected:
             grid_a = settings.grid_charge_amps
             if not charger_state.is_on:
-                self._send_on(grid_a, time.time())
+                self._send_on(grid_a, now)
                 return EVResult.GRID_CHARGING, f"{grid_a}A ({phase_label}, grid)"
             if charger_state.current_amps != grid_a:
-                self._send_amps(grid_a, time.time())
+                self._send_amps(grid_a, now)
                 return EVResult.GRID_CHARGING, f"→ {grid_a}A ({phase_label}, grid)"
             return EVResult.GRID_CHARGING, f"{grid_a}A ({phase_label}, grid)"
-
-        now = time.time()
 
         # Handle boost button toggling: bypass cooldown and ensure immediate action
         if settings.boost != self._state.last_boost:
@@ -269,9 +306,11 @@ class EVChargingLogic:
         # at 25A to a 3-phase EV then starts at 8A instead of ~17 kW.
         # Right after we switch the charger ON, "on but not drawing" just means the
         # car hasn't started yet (and the charger hasn't been polled), so wait.
+        # Likewise right after we lowered the amps: the car is only paused.
         awaiting_draw = (self._state.awaiting_draw_since > 0
                          and now - self._state.awaiting_draw_since < self.PRESET_GRACE_S)
-        if charger_state.is_on and not charger_state.is_charging and not awaiting_draw:
+        if (charger_state.is_on and not charger_state.is_charging
+                and not awaiting_draw and not resuming):
             preset = settings.get_idle_preset_amps()
             if (charger_state.current_amps != preset
                     and now - self._state.last_preset_time >= cooldown):
@@ -351,7 +390,7 @@ class EVChargingLogic:
         if charger_state.is_on and not charger_state.is_charging:
             self._state.step_down_since = 0
             self._state.was_charging = False
-            if (settings.phases or "auto").lower() == "auto":
+            if (settings.phases or "auto").lower() == "auto" and not resuming:
                 self._state.detected_phases = settings.auto_default_phases
                 self._state.phase_detect_streak_1p = 0
                 self._state.phase_detect_streak_3p = 0
@@ -363,24 +402,87 @@ class EVChargingLogic:
 
         # ── Fixed-rate mode (max amps while SOC allows) ──────────────
         target_amps, pacing_detail = self._calc_target_amps(data, settings, active_phases, phase_label)
+        # While the grid feeds the car, use the minimum for its phases
+        min_a = settings.get_min_amps(active_phases)
+        grid_tag = ""
+        if self._state.grid_fed and target_amps > min_a:
+            target_amps, pacing_detail, grid_tag = min_a, "", "grid-fed, "
 
         if not charger_state.is_on:
             self._send_on(target_amps, now)
             if pacing_detail:
                 return EVResult.BATTERY_PACED, pacing_detail
-            return EVResult.CHARGING, f"{target_amps}A ({phase_label}, SOC {soc}%)"
+            return EVResult.CHARGING, f"{target_amps}A ({phase_label}, {grid_tag}SOC {soc}%)"
 
         # Already on — ensure amps match
         if charger_state.current_amps != target_amps:
             self._send_amps(target_amps, now)
             if pacing_detail:
                 return EVResult.BATTERY_PACED, pacing_detail
-            return EVResult.CHARGING, f"→ {target_amps}A ({phase_label}, SOC {soc}%)"
+            return EVResult.CHARGING, f"→ {target_amps}A ({phase_label}, {grid_tag}SOC {soc}%)"
 
         self._state.was_charging = True
         if pacing_detail:
             return EVResult.BATTERY_PACED, pacing_detail
-        return EVResult.CHARGING, f"{charger_state.current_amps}A ({phase_label}, SOC {soc}%)"
+        return EVResult.CHARGING, f"{charger_state.current_amps}A ({phase_label}, {grid_tag}SOC {soc}%)"
+
+    # ------------------------------------------------------------------
+    # Grid-fed minimum (fixed-rate)
+    # ------------------------------------------------------------------
+
+    def _track_grid_fed(self, data: InverterData, settings: EVSettings,
+                        charger_state: ChargerState, now: float,
+                        active_phases: int) -> None:
+        """Fixed-rate mode: track whether the grid is feeding the car.
+
+        Sustained grid import while a car draws means the sun and battery
+        can't cover it (battery held by the schedule or at its floor, or the
+        inverter can't supply a 1-phase car at max), so the car drops to the
+        minimum for its phases. It goes back up only once the house has spare
+        power (export, plus battery charging with EV First) covering the
+        higher rate, so it doesn't bounce between the two.
+        """
+        st = self._state
+        if charger_state.is_charging:
+            st.last_drawing_time = now
+        if (settings.solar_mode or settings.boost
+                or (settings.grid_charge and data.is_grid_connected)):
+            st.grid_fed = False
+            st.grid_import_since = st.spare_since = 0.0
+            return
+        if not charger_state.is_charging:
+            # No car drawing tells nothing about the supply; forget it after a long stop
+            st.grid_import_since = st.spare_since = 0.0
+            if now - st.last_drawing_time >= self.GRID_FED_MEMORY_S:
+                st.grid_fed = False
+            return
+
+        if not st.grid_fed:
+            st.spare_since = 0.0
+            if data.grid_power > self.GRID_FED_IMPORT_W:
+                if st.grid_import_since == 0:
+                    st.grid_import_since = now
+                elif now - st.grid_import_since >= self.GRID_FED_HOLD_S:
+                    st.grid_fed = True
+                    st.grid_import_since = 0.0
+            else:
+                st.grid_import_since = 0.0
+            return
+
+        target, _ = self._calc_target_amps(data, settings, active_phases)
+        eff_voltage = self._get_effective_voltage(data, active_phases, self.single_phase_idx)
+        extra_w = (target - charger_state.current_amps) * eff_voltage
+        spare_w = max(0, -data.grid_power)
+        if settings.ev_first and data.battery_power < 0:
+            spare_w += -data.battery_power
+        if extra_w > 0 and spare_w >= extra_w:
+            if st.spare_since == 0:
+                st.spare_since = now
+            elif now - st.spare_since >= self.GRID_FED_HOLD_S:
+                st.grid_fed = False
+                st.spare_since = 0.0
+        else:
+            st.spare_since = 0.0
 
     # ------------------------------------------------------------------
     # Battery pacing (nighttime)
@@ -589,8 +691,12 @@ class EVChargingLogic:
         self._state.last_decision_time = now
         self._state.last_on_off_sent = False
         self._state.was_charging = False
+        self._state.lowered_at = 0.0
 
     def _send_amps(self, amps: int, now: float) -> None:
+        state = self.charger.get_state()
+        if state.is_charging and amps < state.current_amps:
+            self._state.lowered_at = now  # the car pauses while the charger applies it
         self.charger.set_amps(amps)
         self._state.last_decision_time = now
         self._state.last_amps_sent = amps

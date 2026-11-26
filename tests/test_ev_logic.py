@@ -32,6 +32,14 @@ class FakeCharger:
         self.on_off_sent.append(False)
 
 
+class ApplyingCharger(FakeCharger):
+    """A charger that takes the amps it's sent."""
+
+    def set_amps(self, amps):
+        super().set_amps(amps)
+        self.state.current_amps = amps
+
+
 def make_data(pv_power=1000, soc=60):
     return InverterData(
         soc=soc,
@@ -210,8 +218,8 @@ class TestGridPullStop(unittest.TestCase):
     Grid Pull Stop applies only in Solar Follow; fixed-rate runs until Stop SOC."""
 
     def make_logic(self, current_amps, phase_currents):
-        self.charger = FakeCharger(is_on=True, is_charging=True, current_amps=current_amps,
-                                   phase_currents=phase_currents)
+        self.charger = ApplyingCharger(is_on=True, is_charging=True, current_amps=current_amps,
+                                       phase_currents=phase_currents)
         self.logic = EVChargingLogic(self.charger)
         self.data = make_data(pv_power=0, soc=20)
         self.data.battery_power = 0   # battery held at the floor
@@ -233,10 +241,11 @@ class TestGridPullStop(unittest.TestCase):
         self.assertEqual(self.charger.on_off_sent, [False])
 
     def test_fixed_rate_keeps_charging_on_grid_import(self):
+        # Never switched off; drops to the 3P minimum (8A) because the grid feeds it
         self.make_logic(32, (32.0, 32.0, 32.0))
         results = self.run_for(make_settings(solar_mode=False), 3 * 3600, start=1_000_000.0)
-        self.assertEqual(set(results), {EVResult.CHARGING})
-        self.assertEqual((self.charger.amps_sent, self.charger.on_off_sent), ([], []))
+        self.assertNotIn(EVResult.GRID_PULL_STOP, results)
+        self.assertEqual((self.charger.amps_sent, self.charger.on_off_sent), ([8], []))
 
     def test_battery_paced_session_at_floor_is_not_stopped(self):
         # 21:34-00:16 in the log: 1P car on L1 at 20A, Solar Follow off, pacing on
@@ -268,6 +277,190 @@ class TestGridPullStop(unittest.TestCase):
         results = self.run_for(make_settings(solar_mode=True, boost=True), 1800, start=1_000_000.0)
         self.assertNotIn(EVResult.GRID_PULL_STOP, results)
         self.assertNotIn(False, self.charger.on_off_sent)
+
+
+class TestGridFedMinimum(unittest.TestCase):
+    """Log 08:55-11:14: Solar Follow off, 1P car on L1, battery held at 30% SOC,
+    panels around 200 W on an overcast day, so the car ran on the grid at 32A."""
+
+    T0 = 1_000_000.0
+
+    def setUp(self):
+        self.settings = make_settings(solar_mode=False, min_amps_1p=20, min_amps_3p=16,
+                                      battery_capacity_ah=600)
+        self.data = make_data(pv_power=300, soc=30)  # ≥200 W: not paced, target is Max
+        self.data.battery_power = 0
+        self.data.grid_power = 7000
+
+    def make_logic(self, phase_currents=(32.0, 0.0, 0.0), phases=1, amps=32):
+        self.charger = ApplyingCharger(is_on=True, is_charging=True, current_amps=amps,
+                                       phase_currents=phase_currents)
+        self.logic = EVChargingLogic(self.charger)
+        self.logic._state.detected_phases = phases
+
+    def advance(self, from_s, to_s, step=60):
+        results = []
+        with patch("src.ev_logic.time.time") as clock:
+            for t in range(from_s, to_s + 1, step):
+                clock.return_value = self.T0 + t
+                results.append(self.logic.process(self.data, self.settings))
+        return results
+
+    def test_grid_import_drops_to_1p_minimum_after_five_minutes(self):
+        self.make_logic()
+        self.advance(0, 240)
+        self.assertEqual(self.charger.amps_sent, [])
+        result, detail = self.advance(300, 300)[0]
+        self.assertEqual(self.charger.amps_sent, [20])
+        self.assertEqual(self.charger.on_off_sent, [])
+        self.assertEqual(result, EVResult.CHARGING)
+        self.assertIn("grid-fed", detail)
+
+    def test_three_phase_car_drops_to_3p_minimum(self):
+        self.make_logic((32.0, 32.0, 32.0), phases=3)
+        self.advance(0, 300)
+        self.assertEqual(self.charger.amps_sent, [16])
+
+    def test_stays_at_minimum_while_the_grid_still_feeds(self):
+        self.make_logic()
+        self.advance(0, 300)
+        self.data.grid_power = 4000
+        start = 360
+        for pv in (150, 300, 150, 300):  # around the 200 W "night" threshold
+            self.data.pv_power = pv
+            self.advance(start, start + 1800)
+            start += 1860
+        self.assertEqual(self.charger.amps_sent, [20])
+
+    def test_raises_again_once_export_covers_the_higher_rate(self):
+        self.make_logic()
+        self.advance(0, 300)
+        self.data.pv_power = 9000
+        self.data.grid_power = -3000  # more than the 12A step needs (2760 W)
+        self.advance(360, 600)
+        self.assertEqual(self.charger.amps_sent, [20])  # waits out 5 minutes
+        self.advance(660, 660)
+        self.assertEqual(self.charger.amps_sent, [20, 32])
+
+    def test_small_export_keeps_the_minimum(self):
+        self.make_logic()
+        self.advance(0, 300)
+        self.data.pv_power = 6000
+        self.data.grid_power = -2000  # less than the 2760 W the step to 32A needs
+        self.advance(360, 3960)
+        self.assertEqual(self.charger.amps_sent, [20])
+
+    def test_battery_covering_the_car_keeps_max(self):
+        self.make_logic()
+        self.data.grid_power = 0
+        self.data.battery_power = 7000
+        results = self.advance(0, 3600)
+        self.assertEqual(self.charger.amps_sent, [])
+        self.assertEqual({r for r, _ in results}, {EVResult.CHARGING})
+
+    def test_import_shorter_than_five_minutes_does_not_drop(self):
+        self.make_logic()
+        for start in (0, 300, 600, 900):
+            self.data.grid_power = 7000
+            self.advance(start, start + 240)
+            self.data.grid_power = 0
+            self.advance(start + 270, start + 270)
+        self.assertEqual(self.charger.amps_sent, [])
+
+    def test_boost_keeps_max_on_grid(self):
+        self.make_logic()
+        self.settings.boost = True
+        self.advance(0, 3600)
+        self.assertEqual(self.charger.amps_sent, [])
+
+    def test_car_resuming_after_a_short_stop_stays_at_minimum(self):
+        self.make_logic()
+        self.advance(0, 300)                      # → 20A
+        self.charger.state.is_charging = False    # car stops for 10 minutes
+        self.charger.state.phase_currents = (0.0, 0.0, 0.0)
+        self.advance(360, 900)                    # idle preset → 16A
+        self.charger.state.is_charging = True
+        self.charger.state.phase_currents = (16.0, 0.0, 0.0)
+        self.advance(960, 1500)                   # 1P detected again → its minimum, not 32A
+        self.assertEqual(self.charger.amps_sent, [20, 16, 20])
+
+    def test_forgotten_after_thirty_minutes_without_a_car(self):
+        self.make_logic()
+        self.advance(0, 300)
+        self.charger.state.is_charging = False
+        self.charger.state.phase_currents = (0.0, 0.0, 0.0)
+        self.advance(360, 2040)
+        self.assertTrue(self.logic._state.grid_fed)
+        self.advance(2100, 2100)
+        self.assertFalse(self.logic._state.grid_fed)
+
+
+class TestPauseAfterLowering(unittest.TestCase):
+    """Log 09:00-09:01: after lowering 32→20A the 1P car paused, the app fell back
+    to 3P and wrote 16A, then went on from there."""
+
+    T0 = 1_000_000.0
+
+    def setUp(self):
+        self.settings = make_settings(solar_mode=False, min_amps_1p=20, min_amps_3p=16,
+                                      battery_capacity_ah=600)
+        self.data = make_data(pv_power=0, soc=30)  # night: Battery Paced at the 1P minimum
+        self.data.battery_power = 3000
+        self.charger = ApplyingCharger(is_on=True, is_charging=True, current_amps=32,
+                                       phase_currents=(32.0, 0.0, 0.0))
+        self.logic = EVChargingLogic(self.charger)
+        self.logic._state.detected_phases = 1
+
+    def step(self, t):
+        with patch("src.ev_logic.time.time", return_value=self.T0 + t), \
+                patch.object(EVChargingLogic, "_hours_until", return_value=22.0):
+            return self.logic.process(self.data, self.settings)
+
+    def pause(self):
+        self.charger.state.is_charging = False
+        self.charger.state.phase_currents = (0.0, 0.0, 0.0)
+
+    def test_pause_after_lowering_keeps_1p_and_writes_nothing_more(self):
+        self.step(0)
+        self.assertEqual(self.charger.amps_sent, [20])
+        self.pause()                                   # OFF → set → ON
+        for t in range(10, 60, 10):
+            self.step(t)
+        self.charger.state.is_charging = True
+        self.charger.state.phase_currents = (20.0, 0.0, 0.0)
+        phases = []
+        for t in range(60, 600, 10):
+            self.step(t)
+            phases.append(self.logic.active_phases)
+        self.assertEqual(self.charger.amps_sent, [20])
+        self.assertEqual(self.charger.on_off_sent, [])
+        self.assertEqual(set(phases), {1})
+
+    def test_real_stop_after_lowering_presets_once_the_grace_ends(self):
+        self.step(0)
+        self.pause()                                   # car unplugged
+        self.step(60)
+        self.assertEqual(self.charger.amps_sent, [20])
+        self.step(EVChargingLogic.RESUME_GRACE_S)
+        self.assertEqual(self.charger.amps_sent, [20, 16])
+
+    def test_house_loads_on_other_phases_are_not_a_3p_car(self):
+        # 11:14: charger reports "charging" with no current yet, heat pump on L2/L3
+        self.step(0)
+        self.charger.state.phase_currents = (0.0, 0.0, 0.0)
+        self.data.total_loads = [300, 4000, 4000]
+        for t in range(10, 100, 10):
+            self.step(t)
+        self.assertEqual(self.logic.active_phases, 1)
+
+    def test_charger_without_phase_currents_still_uses_house_loads(self):
+        charger = FakeCharger(is_on=True, is_charging=True, current_amps=32)
+        logic = EVChargingLogic(charger)
+        data = make_data()
+        data.total_loads = [7600, 200, 200]
+        for _ in range(3):
+            logic.process(data, make_settings(solar_mode=False))
+        self.assertEqual((logic.active_phases, logic.single_phase_idx), (1, 0))
 
 
 class TestStatusLogKey(unittest.TestCase):

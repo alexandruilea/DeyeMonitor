@@ -1,7 +1,11 @@
 # Build environment targeting Debian 11 (glibc 2.31) for broad Linux compatibility
 FROM python:3.12-bullseye
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Debian 11 support has ended and its security updates moved to archive.debian.org
+# (deb.debian.org still lists them but returns 404 for the files)
+RUN sed -i 's|deb.debian.org/debian-security|archive.debian.org/debian-security|' /etc/apt/sources.list \
+    && apt-get -o Acquire::Check-Valid-Until=false update \
+    && apt-get install -y --no-install-recommends \
     python3-tk tk-dev binutils upx \
     && rm -rf /var/lib/apt/lists/*
 
